@@ -8,6 +8,17 @@ Ce projet permet de poser des questions à une base de documents locaux. Il util
 
 Les documents sont indexés dans **Qdrant**, les vecteurs sont calculés avec **Sentence Transformers** et la réponse est générée par **Ollama**. Une API **FastAPI** expose le service. Les traitements s’exécutent localement ; l’installation initiale nécessite de télécharger les dépendances, les images Docker et les modèles.
 
+## Algorithmes et modèles utilisés
+
+| Étape | Méthode ou modèle | Rôle dans Noria |
+| --- | --- | --- |
+| Découpage | Fenêtre glissante | Par défaut, chaque fenêtre couvre jusqu’à 300 caractères et avance de 240 caractères. Deux extraits consécutifs partagent ainsi jusqu’à 60 caractères. |
+| Encodage multilingue | `intfloat/multilingual-e5-base` par défaut | Sentence Transformers encode séparément la question et chaque passage avec les préfixes respectifs `query: ` et `passage: `, puis normalise les vecteurs. |
+| Autre modèle d’encodage | `sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2` | Cette option plus légère produit des vecteurs normalisés sans les préfixes E5. Changer de modèle impose de réindexer le corpus. |
+| Indexation vectorielle | HNSW (*Hierarchical Navigable Small World*) | Noria configure dans Qdrant un graphe à plusieurs niveaux pour la recherche approximative de voisins proches (`m=16`, `ef_construct=128`). |
+| Recherche | Similarité cosinus et sélection des *k* meilleurs résultats | Qdrant renvoie jusqu’à `k` passages (3 par défaut), avec un filtre facultatif sur la langue. Noria transmet ces résultats directement au modèle de génération. |
+| Génération | Llama 3.1 8B (`llama3.1:8b` par défaut) | Ollama exécute le modèle choisi via `OLLAMA_MODEL` pour répondre à partir de la question, des passages et de leurs références. |
+
 ## Fonctionnement
 
 ### 1. Préparation et indexation
@@ -90,7 +101,7 @@ flowchart TB
   encode["2. Calculer son embedding avec encode"]
   id["Identifiant UUID dérivé de doc_id et chunk_index"]
   vector["Vecteur &#58; embedding de cet extrait"]
-  payload["Payload &#58; text, doc_id, chunk_index, page, lang et source"]
+  payload["Payload &#58; texte, références, langue, modèle et profil d’encodage"]
   point["3. Assembler un point &#58; id + vector + payload"]
   collection["4. upsert dans la collection docs de Qdrant"]
   index["5. Qdrant organise les vecteurs pour la recherche de voisins"]
@@ -117,7 +128,9 @@ Exemple illustratif d’un point, avec un vecteur abrégé :
     "chunk_index": 0,
     "page": 3,
     "lang": "fr",
-    "source": "data/raw/uploads/abc/contrat.pdf"
+    "source": "data/raw/uploads/abc/contrat.pdf",
+    "embedding_model": "intfloat/multilingual-e5-base",
+    "embedding_profile": "retrieval-v1"
   }
 }
 ```
@@ -167,6 +180,24 @@ Par défaut, `k=3`. Le filtre de langue porte sur `payload.lang` ; une langue vi
 | Tâche en arrière-plan dans le processus API | Suit la pipeline sans infrastructure supplémentaire | État non persistant ; un arrêt ou rechargement du serveur interrompt la tâche. Utiliser une seule instance Uvicorn |
 
 Le service évite désormais d’appeler Ollama lorsqu’aucun extrait ne correspond au filtre. Il ne possède toutefois **aucun seuil minimal de similarité** : des passages peu pertinents peuvent encore être transmis au modèle. Tester une question absente du corpus aide à repérer cette limite.
+
+## Pistes d’amélioration
+
+Ces trois évolutions restent à expérimenter. Pour améliorer la pertinence des réponses, la première étape proposée est de tester le reclassement sur un jeu de questions annotées.
+
+### 1. Reclasser les passages avant la génération (*reranking*)
+
+Dans `rag/search.py`, demander à Qdrant 20 candidats en interne, puis utiliser un **cross-encoder multilingue** qui lit ensemble la question et chaque passage pour leur attribuer un score de pertinence. Conserver les `k` meilleurs passages pour Ollama. Par exemple, pour une question sur la **durée** d’une garantie, le reclassement pourrait faire remonter la clause « 24 mois » devant les modalités de remboursement.
+
+Pour mesurer le gain, repérer les passages attendus pour un ensemble de questions en français et en anglais. Avec et sans reclassement, comparer la proportion de questions ayant au moins un passage pertinent dans les trois premiers résultats et la latence médiane de recherche. Vérifier aussi si le bon passage figure parmi les 20 candidats, car le reclassement ne peut récupérer un passage absent de cette sélection.
+
+### 2. Filtrer par métadonnées et préciser les citations
+
+Ajouter à chaque document un titre, une version et une date d’entrée en vigueur. Propager ces champs dans le fichier Parquet et le *payload* Qdrant, puis exposer les filtres correspondants dans `/retrieve` et `/ask`. Si deux versions d’un contrat coexistent, l’utilisateur pourrait limiter la recherche à la version signée et vérifier le titre, la version et la page dans la citation.
+
+### 3. Conserver les originaux dans un stockage objet
+
+Pour partager le corpus entre plusieurs instances, proposer un stockage compatible S3 en complément de `data/raw/`. Enregistrer la clé de l’objet et son identifiant de version dans les métadonnées de chaque extrait. Une citation pourrait alors ouvrir la version exacte du fichier utilisée lors de l’indexation, même après une mise à jour. Cette option demanderait de gérer les droits de lecture et les erreurs réseau lors de l’import et de la consultation.
 
 ## Interface graphique : importer, indexer, rechercher
 
@@ -240,6 +271,7 @@ Importer le fichier, lancer la pipeline, puis rechercher « Quelle est l’auton
 │   └── static/          # Interface HTML, CSS et JavaScript sans compilation
 ├── rag/
 │   ├── documents.py     # Extraction du texte brut, Markdown et PDF par page
+│   ├── embeddings.py    # Modèles disponibles et préfixes des questions et passages
 │   ├── ingest.py        # Lecture et découpage des documents
 │   ├── index.py         # Calcul des vecteurs et chargement dans Qdrant
 │   ├── search.py        # Recherche, construction du prompt et appel Ollama
@@ -461,10 +493,10 @@ Le `.gitignore` exclut les réglages locaux des IDE (`.idea/`, `.vscode/`), le b
 
 Conserver dans Git les sources, `poetry.lock` et `.env.sample`. Les documents dans `data/raw/` restent versionnables : vérifier leur contenu avant de les ajouter au dépôt.
 
-**Un `.gitignore` ne désindexe pas les fichiers déjà suivis.** Le dépôt contient déjà des fichiers `.idea/`, `__pycache__/` et `data/chunks.parquet` suivis. Pour arrêter leur suivi tout en conservant les copies locales :
+**Un `.gitignore` ne désindexe pas les fichiers déjà suivis.** Pour arrêter le suivi des caches Python et du fichier Parquet tout en conservant les copies locales :
 
 ```bash
-git rm -r --cached .idea app/__pycache__ rag/__pycache__ test/__pycache__
+git rm -r --cached app/__pycache__ rag/__pycache__ test/__pycache__
 git rm --cached data/chunks.parquet
 ```
 
